@@ -11,9 +11,16 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator, Optional
 
+from tools.analysis._mediapipe_tasks import (
+    FACE_DETECTOR_MODEL,
+    MediaPipeModelUnavailable,
+    base_options,
+    has_legacy_solution,
+)
 from tools.base_tool import (
     BaseTool,
     Determinism,
@@ -39,7 +46,9 @@ class FaceTracker(BaseTool):
     dependencies = ["cmd:ffmpeg"]
     install_instructions = (
         "For best results install MediaPipe:\n"
-        "pip install mediapipe opencv-python\n\n"
+        "pip install mediapipe opencv-python\n"
+        "MediaPipe >= 0.10.30 uses the Tasks FaceDetector; its model (~0.2 MB) "
+        "downloads once to ~/.openmontage/mediapipe_models.\n\n"
         "Falls back to OpenCV Haar cascade (ships with opencv-python)."
     )
     agent_skills = ["ffmpeg"]
@@ -156,8 +165,15 @@ class FaceTracker(BaseTool):
 
         start = time.time()
 
+        method = "opencv_haar"
+        fallback_reason = None
         if self._has_mediapipe():
-            result_data = self._track_mediapipe(input_path, sample_fps, confidence)
+            try:
+                result_data = self._track_mediapipe(input_path, sample_fps, confidence)
+                method = "mediapipe"
+            except MediaPipeModelUnavailable as exc:
+                fallback_reason = str(exc)
+                result_data = self._track_opencv(input_path, sample_fps)
         else:
             result_data = self._track_opencv(input_path, sample_fps)
 
@@ -165,18 +181,22 @@ class FaceTracker(BaseTool):
 
         output_path.write_text(json.dumps(result_data, indent=2), encoding="utf-8")
 
+        data = {
+            "output": str(output_path),
+            "video_width": result_data["video_width"],
+            "video_height": result_data["video_height"],
+            "fps": result_data["fps"],
+            "duration_seconds": result_data["duration_seconds"],
+            "frames_sampled": result_data["frame_count"],
+            "faces_detected": result_data["face_detected_count"],
+            "method": method,
+        }
+        if fallback_reason:
+            data["fallback_reason"] = fallback_reason
+
         return ToolResult(
             success=True,
-            data={
-                "output": str(output_path),
-                "video_width": result_data["video_width"],
-                "video_height": result_data["video_height"],
-                "fps": result_data["fps"],
-                "duration_seconds": result_data["duration_seconds"],
-                "frames_sampled": result_data["frame_count"],
-                "faces_detected": result_data["face_detected_count"],
-                "method": "mediapipe" if self._has_mediapipe() else "opencv_haar",
-            },
+            data=data,
             artifacts=[str(output_path)],
             duration_seconds=round(elapsed, 2),
         )
@@ -185,9 +205,7 @@ class FaceTracker(BaseTool):
         self, input_path: Path, sample_fps: float, confidence: float
     ) -> dict:
         import cv2
-        import mediapipe as mp
 
-        mp_face = mp.solutions.face_detection
         cap = cv2.VideoCapture(str(input_path))
 
         video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -203,42 +221,35 @@ class FaceTracker(BaseTool):
         frame_idx = 0
         sampled = 0
 
-        with mp_face.FaceDetection(
-            model_selection=1,  # 1 = full range (up to 5m), 0 = short range (up to 2m)
-            min_detection_confidence=confidence,
-        ) as detector:
-            while cap.isOpened():
-                ret, frame = cap.read()
-                if not ret:
-                    break
+        try:
+            with self._mediapipe_detector(confidence) as detect:
+                while cap.isOpened():
+                    ret, frame = cap.read()
+                    if not ret:
+                        break
 
-                if frame_idx % sample_interval == 0:
-                    sampled += 1
-                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    results = detector.process(rgb)
+                    if frame_idx % sample_interval == 0:
+                        sampled += 1
+                        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                        best = detect(rgb, int(frame_idx * 1000 / video_fps))
 
-                    if results.detections:
-                        # Use the highest-confidence detection
-                        det = max(
-                            results.detections,
-                            key=lambda d: d.score[0],
-                        )
-                        bbox = det.location_data.relative_bounding_box
-                        faces_data.append({
-                            "frame_index": frame_idx,
-                            "timestamp_seconds": round(frame_idx / video_fps, 3),
-                            "confidence": round(det.score[0], 3),
-                            "bbox": {
-                                "x": round(bbox.xmin, 4),
-                                "y": round(bbox.ymin, 4),
-                                "width": round(bbox.width, 4),
-                                "height": round(bbox.height, 4),
-                            },
-                        })
+                        if best is not None:
+                            score, (x, y, w, h) = best
+                            faces_data.append({
+                                "frame_index": frame_idx,
+                                "timestamp_seconds": round(frame_idx / video_fps, 3),
+                                "confidence": round(score, 3),
+                                "bbox": {
+                                    "x": round(x, 4),
+                                    "y": round(y, 4),
+                                    "width": round(w, 4),
+                                    "height": round(h, 4),
+                                },
+                            })
 
-                frame_idx += 1
-
-        cap.release()
+                    frame_idx += 1
+        finally:
+            cap.release()
 
         return {
             "video_width": video_w,
@@ -249,6 +260,60 @@ class FaceTracker(BaseTool):
             "face_detected_count": len(faces_data),
             "faces": faces_data,
         }
+
+    @contextmanager
+    def _mediapipe_detector(
+        self, confidence: float
+    ) -> Iterator[Callable[[Any, int], Optional[tuple[float, tuple[float, float, float, float]]]]]:
+        """Yield ``detect(rgb, timestamp_ms) -> (score, (x, y, w, h)) | None``.
+
+        Coordinates are relative to the frame. Uses the legacy
+        ``mp.solutions`` API when present, otherwise the Tasks FaceDetector.
+        """
+        import mediapipe as mp
+
+        if has_legacy_solution(mp, "face_detection"):
+            with mp.solutions.face_detection.FaceDetection(
+                model_selection=1,  # 1 = full range (up to 5m), 0 = short range (up to 2m)
+                min_detection_confidence=confidence,
+            ) as detector:
+
+                def detect_legacy(rgb, _timestamp_ms):
+                    results = detector.process(rgb)
+                    if not results.detections:
+                        return None
+                    det = max(results.detections, key=lambda d: d.score[0])
+                    bbox = det.location_data.relative_bounding_box
+                    return det.score[0], (bbox.xmin, bbox.ymin, bbox.width, bbox.height)
+
+                yield detect_legacy
+            return
+
+        from mediapipe.tasks.python import vision
+
+        options = vision.FaceDetectorOptions(
+            base_options=base_options(FACE_DETECTOR_MODEL),
+            running_mode=vision.RunningMode.VIDEO,
+            min_detection_confidence=confidence,
+        )
+        with vision.FaceDetector.create_from_options(options) as detector:
+
+            def detect_tasks(rgb, timestamp_ms):
+                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                result = detector.detect_for_video(image, timestamp_ms)
+                if not result.detections:
+                    return None
+                det = max(result.detections, key=lambda d: d.categories[0].score)
+                box = det.bounding_box  # pixel coordinates
+                frame_h, frame_w = rgb.shape[:2]
+                return det.categories[0].score, (
+                    box.origin_x / frame_w,
+                    box.origin_y / frame_h,
+                    box.width / frame_w,
+                    box.height / frame_h,
+                )
+
+            yield detect_tasks
 
     def _track_opencv(self, input_path: Path, sample_fps: float) -> dict:
         """Fallback: OpenCV Haar cascade face detection."""
