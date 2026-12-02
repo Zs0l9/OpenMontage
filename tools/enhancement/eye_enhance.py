@@ -13,11 +13,17 @@ Falls back to FFmpeg region-based filters if MediaPipe is not installed.
 
 from __future__ import annotations
 
-import json
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator, Optional, Sequence
 
+from tools.analysis._mediapipe_tasks import (
+    FACE_LANDMARKER_MODEL,
+    MediaPipeModelUnavailable,
+    base_options,
+    has_legacy_solution,
+)
 from tools.base_tool import (
     BaseTool,
     Determinism,
@@ -57,7 +63,9 @@ class EyeEnhance(BaseTool):
     dependencies = ["cmd:ffmpeg"]
     install_instructions = (
         "For best results install MediaPipe and OpenCV:\n"
-        "pip install mediapipe opencv-python numpy\n\n"
+        "pip install mediapipe opencv-python numpy\n"
+        "MediaPipe >= 0.10.30 uses the Tasks FaceLandmarker; its model (~3.7 MB) "
+        "downloads once to ~/.openmontage/mediapipe_models.\n\n"
         "Without MediaPipe, falls back to FFmpeg eye-region filter (less precise)."
     )
     agent_skills = ["ffmpeg"]
@@ -160,7 +168,12 @@ class EyeEnhance(BaseTool):
         start = time.time()
 
         if self._has_mediapipe() and self._has_opencv():
-            result = self._enhance_mediapipe(input_path, output_path, inputs)
+            try:
+                result = self._enhance_mediapipe(input_path, output_path, inputs)
+            except MediaPipeModelUnavailable as exc:
+                result = self._enhance_opencv_only(input_path, output_path, inputs)
+                if result.success:
+                    result.data["fallback_reason"] = str(exc)
         elif self._has_opencv():
             result = self._enhance_opencv_only(input_path, output_path, inputs)
         else:
@@ -178,8 +191,6 @@ class EyeEnhance(BaseTool):
     ) -> ToolResult:
         """Full MediaPipe Face Mesh + OpenCV pipeline for precise eye enhancement."""
         import cv2
-        import numpy as np
-        import mediapipe as mp
 
         operations = inputs.get("operations", ["dark_circles", "brighten_eyes"])
         dark_intensity = inputs.get("dark_circle_intensity", 0.4)
@@ -188,51 +199,44 @@ class EyeEnhance(BaseTool):
         codec_fourcc = inputs.get("codec", "libx264")
         crf = inputs.get("crf", 18)
 
-        mp_face_mesh = mp.solutions.face_mesh
+        # Resolve the landmarker first: a missing Tasks model raises
+        # MediaPipeModelUnavailable before any output file is created.
+        with self._mediapipe_landmarker() as (find_landmarks, method):
+            cap = cv2.VideoCapture(str(input_path))
+            fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-        cap = cv2.VideoCapture(str(input_path))
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            # Write to temp file, then mux audio via FFmpeg
+            temp_video = output_path.parent / f".{output_path.stem}_temp.mp4"
 
-        # Write to temp file, then mux audio via FFmpeg
-        temp_video = output_path.parent / f".{output_path.stem}_temp.mp4"
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer = cv2.VideoWriter(str(temp_video), fourcc, fps, (width, height))
 
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(str(temp_video), fourcc, fps, (width, height))
+            frames_processed = 0
+            frames_enhanced = 0
 
-        frames_processed = 0
-        frames_enhanced = 0
+            try:
+                while cap.isOpened():
+                    ret, frame = cap.read()
+                    if not ret:
+                        break
 
-        with mp_face_mesh.FaceMesh(
-            static_image_mode=False,
-            max_num_faces=1,
-            refine_landmarks=True,  # Enables iris landmarks (468-477)
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5,
-        ) as face_mesh:
-            while cap.isOpened():
-                ret, frame = cap.read()
-                if not ret:
-                    break
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    landmarks = find_landmarks(rgb, int(frames_processed * 1000 / fps))
+                    frames_processed += 1
 
-                frames_processed += 1
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                results = face_mesh.process(rgb)
+                    if landmarks is not None:
+                        frame = self._apply_eye_enhancements(
+                            frame, landmarks, width, height,
+                            operations, dark_intensity, brighten_intensity, sharpen_intensity,
+                        )
+                        frames_enhanced += 1
 
-                if results.multi_face_landmarks:
-                    landmarks = results.multi_face_landmarks[0]
-                    frame = self._apply_eye_enhancements(
-                        frame, landmarks, width, height,
-                        operations, dark_intensity, brighten_intensity, sharpen_intensity,
-                    )
-                    frames_enhanced += 1
-
-                writer.write(frame)
-
-        cap.release()
-        writer.release()
+                    writer.write(frame)
+            finally:
+                cap.release()
+                writer.release()
 
         # Mux original audio back with FFmpeg
         cmd = [
@@ -259,13 +263,62 @@ class EyeEnhance(BaseTool):
             data={
                 "input": str(input_path),
                 "output": str(output_path),
-                "method": "mediapipe_face_mesh",
+                "method": method,
                 "frames_processed": frames_processed,
                 "frames_enhanced": frames_enhanced,
                 "operations": operations,
             },
             artifacts=[str(output_path)],
         )
+
+    @contextmanager
+    def _mediapipe_landmarker(self) -> Iterator[tuple[Callable[[Any, int], Optional[Sequence[Any]]], str]]:
+        """Yield ``(find_landmarks(rgb, timestamp_ms) -> landmarks | None, method)``.
+
+        Landmarks include the iris points (468-477). Uses the legacy
+        ``mp.solutions.face_mesh`` API when present, otherwise the Tasks
+        FaceLandmarker.
+        """
+        import mediapipe as mp
+
+        if has_legacy_solution(mp, "face_mesh"):
+            with mp.solutions.face_mesh.FaceMesh(
+                static_image_mode=False,
+                max_num_faces=1,
+                refine_landmarks=True,  # Enables iris landmarks (468-477)
+                min_detection_confidence=0.5,
+                min_tracking_confidence=0.5,
+            ) as face_mesh:
+
+                def find_legacy(rgb, _timestamp_ms):
+                    results = face_mesh.process(rgb)
+                    if not results.multi_face_landmarks:
+                        return None
+                    return results.multi_face_landmarks[0].landmark
+
+                yield find_legacy, "mediapipe_face_mesh"
+            return
+
+        from mediapipe.tasks.python import vision
+
+        options = vision.FaceLandmarkerOptions(
+            base_options=base_options(FACE_LANDMARKER_MODEL),
+            running_mode=vision.RunningMode.VIDEO,
+            num_faces=1,
+            min_face_detection_confidence=0.5,
+            min_face_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+        with vision.FaceLandmarker.create_from_options(options) as landmarker:
+
+            def find_tasks(rgb, timestamp_ms):
+                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                result = landmarker.detect_for_video(image, timestamp_ms)
+                if not result.face_landmarks:
+                    return None
+                return result.face_landmarks[0]
+
+            yield find_tasks, "mediapipe_face_landmarker"
 
     def _apply_eye_enhancements(
         self,
@@ -284,12 +337,13 @@ class EyeEnhance(BaseTool):
 
         result = frame.copy()
 
-        # Convert landmarks to pixel coordinates
+        # Convert landmarks (an indexable sequence of objects with normalized
+        # .x/.y — legacy Face Mesh or Tasks FaceLandmarker) to pixel coordinates
         def lm_to_px(indices):
             points = []
             for idx in indices:
-                if idx < len(landmarks.landmark):
-                    lm = landmarks.landmark[idx]
+                if idx < len(landmarks):
+                    lm = landmarks[idx]
                     points.append((int(lm.x * width), int(lm.y * height)))
             return np.array(points, dtype=np.int32)
 
